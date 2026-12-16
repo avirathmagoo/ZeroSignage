@@ -1,0 +1,17 @@
+[Unit]
+Description=PiSignage digital signage
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Runs as root so it can always own the display (DRM) and GPIO, and bind port 80.
+ExecStart=/usr/bin/python3 /opt/pisignage/signage.py
+Environment=PYTHONUNBUFFERED=1
+RuntimeDirectory=pisignage
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

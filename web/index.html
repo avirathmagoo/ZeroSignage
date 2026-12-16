@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PiSignage</title>
+<style>
+:root{--bg:#0b1220;--card:#131c2e;--line:#22304a;--txt:#e2e8f0;--mute:#8aa0bd;--acc:#38bdf8;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--r:12px}
+@media (prefers-color-scheme:light){:root{--bg:#f1f5f9;--card:#fff;--line:#d5deea;--txt:#0f172a;--mute:#56708f;--acc:#0284c7;--ok:#15803d;--warn:#b45309;--bad:#dc2626}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{padding:14px 18px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;border-bottom:1px solid var(--line);background:var(--card);position:sticky;top:0;z-index:5}
+h1{font-size:18px;margin:0;display:flex;gap:10px;align-items:center}
+.pill{font-size:11px;font-weight:700;letter-spacing:.06em;padding:3px 9px;border-radius:99px;background:var(--acc);color:#04121f}
+.stats{display:flex;flex-wrap:wrap;gap:6px 14px;color:var(--mute);font-size:13px;margin-left:auto}
+.stats b{color:var(--txt);font-weight:600}
+nav{display:flex;gap:4px;padding:10px 14px 0;overflow-x:auto}
+nav button{background:none;border:0;color:var(--mute);padding:10px 16px;font:inherit;font-weight:600;border-bottom:2px solid transparent;cursor:pointer;white-space:nowrap}
+nav button.on{color:var(--acc);border-color:var(--acc)}
+main{max-width:980px;margin:0 auto;padding:16px 14px 90px}
+.panel{display:none}.panel.on{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px;margin-bottom:12px}
+.hint{color:var(--mute);font-size:13px}
+button,select,input{font:inherit;color:inherit}
+.btn{background:var(--acc);color:#04121f;border:0;border-radius:9px;padding:9px 16px;font-weight:700;cursor:pointer}
+.btn.ghost{background:none;color:var(--txt);border:1px solid var(--line)}
+.btn.danger{background:none;color:var(--bad);border:1px solid var(--bad)}
+.btn.sm{padding:5px 10px;font-size:13px}
+.btn:disabled{opacity:.5;cursor:wait}
+input[type=text],input[type=number],input[type=password],select{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;width:100%}
+input[type=number]{width:84px}
+input[type=color]{width:46px;height:36px;border:1px solid var(--line);border-radius:8px;background:none;padding:2px}
+.drop{border:2px dashed var(--line);border-radius:var(--r);padding:26px 14px;text-align:center;color:var(--mute);cursor:pointer;transition:.15s}
+.drop.over{border-color:var(--acc);color:var(--acc);background:rgba(56,189,248,.07)}
+.up{display:flex;gap:10px;align-items:center;font-size:13px;margin-top:8px}
+.bar{flex:1;height:6px;background:var(--line);border-radius:9px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .1s}
+.item{display:grid;grid-template-columns:84px 1fr auto;gap:12px;align-items:center}
+.thumb{width:84px;height:52px;border-radius:8px;background:#000;overflow:hidden;display:grid;place-items:center;color:#fff;font-size:22px}
+.thumb img{width:100%;height:100%;object-fit:cover}
+.name{font-weight:600;word-break:break-all}
+.badge{font-size:11px;padding:1px 7px;border-radius:6px;border:1px solid var(--line);color:var(--mute);margin-left:6px;vertical-align:1px}
+.warn{color:var(--warn);font-size:12.5px;margin-top:3px}
+.ctrl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end}
+.item.off{opacity:.55}
+.sw{position:relative;width:40px;height:22px;flex:none}.sw input{opacity:0;position:absolute;inset:0;margin:0;cursor:pointer;z-index:1}
+.sw span{position:absolute;inset:0;background:var(--line);border-radius:99px;transition:.15s}
+.sw span:after{content:"";position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:.15s}
+.sw input:checked+span{background:var(--ok)}.sw input:checked+span:after{transform:translateX(18px)}
+.ic{background:none;border:1px solid var(--line);border-radius:8px;width:32px;height:32px;cursor:pointer;color:var(--txt)}
+.ic:hover{border-color:var(--acc)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px 16px}
+label.f{display:block;font-weight:600;font-size:13px}label.f .hint{font-weight:400;display:block;margin-top:2px}label.f>*:first-child{margin-bottom:5px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.trig{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;align-items:end}
+.savebar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:10px 16px;display:none;gap:12px;align-items:center;justify-content:center;z-index:6}
+.savebar.show{display:flex}
+#toast{position:fixed;top:70px;left:50%;transform:translateX(-50%);padding:10px 18px;border-radius:10px;background:var(--card);border:1px solid var(--line);box-shadow:0 8px 30px rgba(0,0,0,.35);z-index:20;opacity:0;pointer-events:none;transition:.2s;max-width:90vw}
+#toast.show{opacity:1}#toast.err{border-color:var(--bad);color:var(--bad)}#toast.ok{border-color:var(--ok)}
+.empty{text-align:center;color:var(--mute);padding:28px 10px}
+code{background:var(--bg);border:1px solid var(--line);padding:1px 6px;border-radius:6px;font-size:13px}
+@media(max-width:560px){.item{grid-template-columns:64px 1fr}.thumb{width:64px;height:42px}.ctrl{grid-column:1/-1;justify-content:flex-start}}
+</style>
+</head>
+<body>
+<header>
+  <h1>PiSignage <span class="pill">EDIT MODE</span></h1>
+  <div class="stats" id="stats"></div>
+</header>
+<nav id="tabs">
+  <button data-t="playlist" class="on">Playlist</button>
+  <button data-t="triggers">GPIO triggers</button>
+  <button data-t="settings">Settings</button>
+  <button data-t="system">System</button>
+</nav>
+<main>
+  <section class="panel on" id="p-playlist">
+    <div class="drop" id="drop"><b>Drop images &amp; videos here</b><br>or tap to choose files
+      <div class="hint" style="margin-top:6px">jpg · png · webp · bmp · mp4 · m4v · mov · mkv · avi · webm</div></div>
+    <input type="file" id="file" multiple hidden accept="image/*,video/*,.mkv">
+    <div id="uploads"></div>
+    <p class="hint" style="margin:14px 2px 8px">Plays top to bottom, then repeats. Changes here save automatically. Images use their own duration (blank = default); videos always play in full.</p>
+    <div id="list"></div>
+  </section>
+
+  <section class="panel" id="p-triggers">
+    <div class="card"><b>Show media when a GPIO is connected to GND</b>
+      <div class="hint">Wire a button or switch between the GPIO and any GND pin. <b>While grounded</b> keeps the media on screen until you let go (videos loop). <b>Timed</b> shows an image for N seconds (a video plays once) after a press. Playback then resumes.</div></div>
+    <div id="trigs"></div>
+    <div class="row"><button class="btn ghost" id="addTrig">+ Add trigger</button></div>
+  </section>
+
+  <section class="panel" id="p-settings"><div class="card" id="setForm"></div></section>
+
+  <section class="panel" id="p-system">
+    <div class="card">
+      <b>Back to normal playback</b>
+      <div class="hint" style="margin:4px 0 10px">Remove the edit jumper from the GPIO header first, then press the button. (Rebooting also works.)</div>
+      <button class="btn" id="startPlay">Start playback now</button>
+    </div>
+    <div class="card"><b>Power</b>
+      <div class="row" style="margin-top:10px"><button class="btn ghost" id="reboot">Reboot</button><button class="btn danger" id="shutdown">Shut down</button></div>
+      <div class="hint" style="margin-top:8px">After shutting down, wait for the green LED to stop blinking before removing power.</div></div>
+    <div class="card" id="sysinfo"></div>
+  </section>
+</main>
+<div class="savebar" id="savebar"><span id="saveMsg">Unsaved changes</span><button class="btn" id="saveBtn">Save</button><button class="btn ghost" id="revertBtn">Discard</button></div>
+<div id="toast"></div>
+
+<script>
+const $=(s,e=document)=>e.querySelector(s), $$=(s,e=document)=>[...e.querySelectorAll(s)];
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let S=null, dirty=null; // dirty: 'triggers' | 'settings' | null
+
+async function api(path,body,method){
+  const o={method:method||(body!==undefined?'POST':'GET'),headers:{}};
+  if(body!==undefined){o.headers['Content-Type']='application/json';o.body=JSON.stringify(body)}
+  const r=await fetch(path,o); let j={}; try{j=await r.json()}catch(e){}
+  if(!r.ok) throw new Error(j.error||('Request failed ('+r.status+')'));
+  return j;
+}
+let tt; function toast(m,k){const t=$('#toast');t.textContent=m;t.className='show '+(k||'');clearTimeout(tt);tt=setTimeout(()=>t.className='',k=='err'?5000:1800)}
+const fail=e=>toast(e.message,'err');
+const fmt=b=>b>1e9?(b/1e9).toFixed(1)+' GB':b>1e6?(b/1e6).toFixed(0)+' MB':Math.round(b/1e3)+' KB';
+
+async function load(keepDirty){
+  const s=await api('/api/state'); S=s; if(!keepDirty) dirty=null;
+  renderStats(); renderList(); renderTrigs(); renderSettings(); renderSys(); bar();
+}
+function renderStats(){
+  const y=S.system,d=S.display;
+  $('#stats').innerHTML=[
+    y.ip?`<span>IP <b>${esc(y.ip)}</b></span>`:'',
+    `<span>Screen <b>${d.connected?d.detected.join('×')+' → '+d.label:'not detected ('+d.label+')'}</b></span>`,
+    y.disk_free!=null?`<span>Free <b>${fmt(y.disk_free)}</b></span>`:'',
+    y.cpu_temp!=null?`<span>CPU <b>${y.cpu_temp.toFixed(0)}°C</b></span>`:''].join('');
+}
+
+/* ---------- playlist ---------- */
+const fileOf=n=>S.files.find(f=>f.name==n);
+function renderList(){
+  const L=$('#list');
+  if(!S.playlist.length){L.innerHTML='<div class="card empty">No media yet. Upload some images or videos above.</div>';return}
+  L.innerHTML=S.playlist.map((it,i)=>{
+    const f=fileOf(it.file)||{type:'image',warnings:[]}, vid=f.type=='video';
+    const warns=(f.warnings||[]).map(w=>`<div class="warn">⚠ ${esc(w)}</div>`).join('');
+    const info=vid&&f.info?`<span class="hint"> ${f.info.width}×${f.info.height} · ${f.info.fps} fps · ${(f.info.codec||'').toUpperCase()} · ${Math.round(f.info.duration)} s</span>`:'';
+    return `<div class="card item ${it.enabled?'':'off'}" data-i="${i}">
+      <div class="thumb">${vid?'▶':`<img loading="lazy" src="/media/${encodeURIComponent(it.file)}" alt="">`}</div>
+      <div><span class="name">${esc(it.file)}</span><span class="badge">${f.type}</span>${info}<span class="hint"> ${f.size?fmt(f.size):''}</span>${warns}</div>
+      <div class="ctrl">
+        ${vid?'<span class="hint">plays in full</span>':`<input type="number" min="1" max="86400" placeholder="${S.settings.image_duration}" value="${it.duration??''}" data-a="dur" title="Seconds (blank = default)"><span class="hint">sec</span>`}
+        <label class="sw" title="Include in playlist"><input type="checkbox" data-a="en" ${it.enabled?'checked':''}><span></span></label>
+        <button class="ic" data-a="up" title="Move up">▲</button><button class="ic" data-a="down" title="Move down">▼</button>
+        <button class="ic" data-a="prev" title="Preview on the screen">👁</button>
+        <button class="ic" data-a="del" title="Delete file" style="color:var(--bad)">✕</button>
+      </div></div>`}).join('');
+}
+let plT; function savePlaylist(){clearTimeout(plT);plT=setTimeout(async()=>{
+  try{await api('/api/playlist',{items:S.playlist});toast('Saved ✓','ok')}catch(e){fail(e)}},450)}
+$('#list').addEventListener('change',e=>{
+  const row=e.target.closest('.item'); if(!row)return; const it=S.playlist[+row.dataset.i], a=e.target.dataset.a;
+  if(a=='dur'){it.duration=e.target.value?Math.max(1,+e.target.value):null;savePlaylist()}
+  if(a=='en'){it.enabled=e.target.checked;row.classList.toggle('off',!it.enabled);savePlaylist()}
+});
+$('#list').addEventListener('click',async e=>{
+  const b=e.target.closest('button'); if(!b)return; const row=b.closest('.item'),i=+row.dataset.i,a=b.dataset.a,p=S.playlist;
+  if(a=='up'&&i>0){[p[i-1],p[i]]=[p[i],p[i-1]];renderList();savePlaylist()}
+  if(a=='down'&&i<p.length-1){[p[i+1],p[i]]=[p[i],p[i+1]];renderList();savePlaylist()}
+  if(a=='prev'){try{await api('/api/preview',{file:p[i].file});toast('Showing on the screen for 20 s')}catch(e){fail(e)}}
+  if(a=='del'&&confirm('Delete '+p[i].file+' from the device?')){
+    try{await api('/api/media/'+encodeURIComponent(p[i].file),undefined,'DELETE');await load(true)}catch(e){fail(e)}}
+});
+
+/* ---------- upload ---------- */
+const drop=$('#drop'),fin=$('#file');
+drop.onclick=()=>fin.click();
+['dragover','dragenter'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',e=>upload([...e.dataTransfer.files]));
+fin.onchange=()=>{upload([...fin.files]);fin.value=''};
+async function upload(files){
+  for(const f of files){
+    const row=document.createElement('div');row.className='up';
+    row.innerHTML=`<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 40%">${esc(f.name)}</span><div class="bar"><i></i></div><span class="hint st">0%</span>`;
+    $('#uploads').appendChild(row);
+    await new Promise(res=>{
+      const x=new XMLHttpRequest(),fd=new FormData();fd.append('file',f);
+      x.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);$('i',row).style.width=p+'%';$('.st',row).textContent=p<100?p+'%':'processing…'}};
+      x.onload=()=>{let j={};try{j=JSON.parse(x.responseText)}catch(e){}
+        if(x.status==200){$('i',row).style.width='100%';$('.st',row).textContent='done ✓';$('.st',row).style.color='var(--ok)'}
+        else{$('.st',row).textContent=j.error||'failed';$('.st',row).style.color='var(--bad)'}res()};
+      x.onerror=()=>{$('.st',row).textContent='network error';$('.st',row).style.color='var(--bad)';res()};
+      x.open('POST','/api/upload');x.send(fd);
+    });
+  }
+  await load(true); setTimeout(()=>$$('.up').forEach(r=>r.remove()),4000);
+}
+
+/* ---------- triggers ---------- */
+const pinLabel=p=>`GPIO ${p} (pin ${S.phys[p]})`;
+function renderTrigs(){
+  const T=$('#trigs'), media=S.files;
+  if(!S.triggers.length){T.innerHTML='<div class="card empty">No triggers yet.</div>';return}
+  T.innerHTML=S.triggers.map((t,i)=>{
+    const pins=S.pins.filter(p=>p!=S.settings.edit_pin);
+    return `<div class="card trig" data-i="${i}">
+      <label class="f">GPIO pin<div class="row" style="flex-wrap:nowrap"><select data-k="pin">${pins.map(p=>`<option value="${p}" ${p==t.pin?'selected':''}>${pinLabel(p)}</option>`).join('')}</select><button class="btn ghost sm" data-a="detect" title="Ground the pin you wired, it is detected for you">Detect</button></div></label>
+      <label class="f">Media<select data-k="file">${media.map(f=>`<option ${f.name==t.file?'selected':''}>${esc(f.name)}</option>`).join('')}</select></label>
+      <label class="f">Behaviour<select data-k="mode"><option value="hold" ${t.mode=='hold'?'selected':''}>While grounded</option><option value="timed" ${t.mode=='timed'?'selected':''}>Timed</option></select></label>
+      ${t.mode=='timed'?`<label class="f">Seconds (images)<input type="number" min="1" data-k="duration" value="${t.duration}"></label>`:''}
+      <label class="f">Label (optional)<input type="text" maxlength="40" data-k="label" value="${esc(t.label||'')}"></label>
+      <div class="row"><label class="sw" title="Enabled"><input type="checkbox" data-k="enabled" ${t.enabled?'checked':''}><span></span></label><button class="btn danger sm" data-a="rm">Remove</button></div>
+    </div>`}).join('');
+}
+$('#addTrig').onclick=()=>{
+  if(!S.files.length)return toast('Upload some media first','err');
+  const used=new Set(S.triggers.map(t=>t.pin)), free=S.pins.filter(p=>p!=S.settings.edit_pin&&!used.has(p));
+  if(!free.length)return toast('No free pins left','err');
+  const pref=[27,22,23,24,25,5,6,12,13,16,19,26,20,21].find(p=>free.includes(p))||free[0];
+  S.triggers.push({id:'',pin:pref,file:S.files[0].name,mode:'hold',duration:10,enabled:true,label:''});
+  dirty='triggers';renderTrigs();bar();
+};
+$('#trigs').addEventListener('change',e=>{
+  const row=e.target.closest('.trig'); if(!row||!e.target.dataset.k)return; const t=S.triggers[+row.dataset.i],k=e.target.dataset.k;
+  t[k]=k=='enabled'?e.target.checked:(k=='pin'||k=='duration')?+e.target.value:e.target.value;
+  dirty='triggers';if(k=='mode')renderTrigs();bar();
+});
+$('#trigs').addEventListener('click',async e=>{
+  const b=e.target.closest('button'); if(!b)return; const row=b.closest('.trig'),i=+row.dataset.i;
+  if(b.dataset.a=='rm'){S.triggers.splice(i,1);dirty='triggers';renderTrigs();bar()}
+  if(b.dataset.a=='detect'){
+    b.disabled=true;b.textContent='Listening…';toast('Connect the pin to GND now (15 s)…');
+    try{const r=await api('/api/detect_pin',{});
+      if(r.pin==null)toast('Nothing detected','err');
+      else if(r.pin==S.settings.edit_pin)toast('That is the edit-mode pin','err');
+      else{S.triggers[i].pin=r.pin;dirty='triggers';toast('Detected '+pinLabel(r.pin),'ok')}}
+    catch(e){fail(e)}
+    renderTrigs();bar();
+  }
+});
+
+/* ---------- settings ---------- */
+const FIELDS=[
+ ['image_duration','Default image time','number','Seconds each image is shown unless set individually.'],
+ ['shuffle','Shuffle order','bool','Random order on every loop.'],
+ ['fit','Picture fit','sel',[['fit','Fit (black bars)'],['fill','Fill (crop edges)'],['stretch','Stretch']]],
+ ['rotate','Screen rotation','sel',[[0,'0° (landscape)'],[90,'90°'],[180,'180°'],[270,'270°']]],
+ ['resolution','Output resolution','sel',[['auto','Auto (follow monitor, max 1080p)'],['1080','Force 1080p'],['720','Force 720p']],'Applied after restarting playback.'],
+ ['background','Background colour','color'],
+ ['mute','Mute video audio','bool'],
+ ['optimize_images','Shrink uploaded images to screen size','bool','Saves RAM and speeds up slide changes. Takes effect for new uploads.'],
+ ['edit_pin','Edit-mode pin (BCM)','pin','Ground this pin while booting to enter edit mode. Applied on the next boot.'],
+ ['web_port','Web UI port','number','Applied on the next edit-mode boot.'],
+ ['vo','Video output','sel',[['gpu','gpu (recommended)'],['drm','drm (lighter, fallback)']],'Change only if playback is broken.'],
+ ['hwdec','Hardware decoding','text','Default v4l2m2m-copy. Use "no" to disable.'],
+];
+function renderSettings(){
+  const s=S.settings;
+  $('#setForm').innerHTML='<div class="grid">'+FIELDS.map(([k,l,t,h,h2])=>{
+    let c='';
+    if(t=='number')c=`<input type="number" data-k="${k}" value="${s[k]}">`;
+    else if(t=='text')c=`<input type="text" data-k="${k}" value="${esc(s[k])}">`;
+    else if(t=='color')c=`<input type="color" data-k="${k}" value="${s[k]}">`;
+    else if(t=='bool')c=`<label class="sw"><input type="checkbox" data-k="${k}" ${s[k]?'checked':''}><span></span></label>`;
+    else if(t=='pin')c=`<select data-k="${k}">${S.pins.map(p=>`<option value="${p}" ${p==s[k]?'selected':''}>${pinLabel(p)}</option>`).join('')}</select>`;
+    else c=`<select data-k="${k}">${h.map(([v,n])=>`<option value="${v}" ${String(v)==String(s[k])?'selected':''}>${n}</option>`).join('')}</select>`;
+    const hint=t=='sel'?h2:h;
+    return `<label class="f"><span>${l}</span>${c}${hint&&typeof hint=='string'?`<span class="hint">${hint}</span>`:''}</label>`}).join('')+
+  `<label class="f"><span>Web UI password</span><input type="password" data-k="web_password" autocomplete="new-password" placeholder="${s.web_password_set?'•••••• (set — type to change)':'none'}"><span class="hint">Protects this page. User name can be anything.</span></label>
+   ${s.web_password_set?'<label class="f"><span>Remove password</span><label class="sw"><input type="checkbox" data-k="_clearpw"><span></span></label></label>':''}</div>`;
+}
+$('#setForm').addEventListener('change',e=>{
+  const k=e.target.dataset.k; if(!k)return;
+  let v=e.target.type=='checkbox'?e.target.checked:e.target.value;
+  if(['image_duration','web_port','edit_pin','rotate'].includes(k))v=+v;
+  S.settings[k]=v;dirty='settings';bar();
+});
+$('#setForm').addEventListener('input',e=>{if(e.target.dataset.k=='web_password'){S.settings.web_password=e.target.value;dirty='settings';bar()}});
+
+/* ---------- save bar ---------- */
+function bar(){$('#savebar').classList.toggle('show',!!dirty);$('#saveMsg').textContent=dirty=='triggers'?'Unsaved trigger changes':'Unsaved settings'}
+$('#saveBtn').onclick=async()=>{
+  try{
+    if(dirty=='triggers')await api('/api/triggers',{triggers:S.triggers});
+    else if(dirty=='settings'){
+      const b={...S.settings};delete b.web_password_set;
+      if(b._clearpw){b.web_password='';delete b._clearpw}else if(!b.web_password)delete b.web_password;
+      await api('/api/settings',b);
+    }
+    toast('Saved ✓','ok');dirty=null;await load();
+  }catch(e){fail(e)}
+};
+$('#revertBtn').onclick=()=>load();
+
+/* ---------- system ---------- */
+function renderSys(){
+  const y=S.system;
+  $('#sysinfo').innerHTML=`<b>Device</b><div class="hint" style="margin-top:6px">Host <code>${esc(y.hostname)}</code> · IP <code>${esc(y.ip||'—')}</code><br>
+  Storage free ${y.disk_free!=null?fmt(y.disk_free)+' of '+fmt(y.disk_total):'—'} · RAM free ${y.mem_free!=null?fmt(y.mem_free):'—'}${y.cpu_temp!=null?' · CPU '+y.cpu_temp.toFixed(1)+'°C':''}<br>
+  Screen ${S.display.connected?S.display.detected.join('×')+' detected, output '+S.display.target.join('×'):'no monitor detected'}</div>`;
+}
+async function sys(action,msg,okmsg){
+  if(msg&&!confirm(msg))return;
+  try{await api('/api/system',{action});toast(okmsg,'ok')}catch(e){fail(e)}
+}
+$('#startPlay').onclick=()=>sys('start-playback',null,'Starting playback… this page will stop responding.');
+$('#reboot').onclick=()=>sys('reboot','Reboot the device now?','Rebooting…');
+$('#shutdown').onclick=()=>sys('shutdown','Shut the device down?','Shutting down…');
+
+/* ---------- tabs ---------- */
+$('#tabs').addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b)return;
+  $$('#tabs button').forEach(x=>x.classList.toggle('on',x==b));
+  $$('.panel').forEach(p=>p.classList.toggle('on',p.id=='p-'+b.dataset.t));
+});
+load().catch(fail);
+</script>
+</body>
+</html>
