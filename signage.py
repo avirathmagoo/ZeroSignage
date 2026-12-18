@@ -11,10 +11,13 @@ See README.md for installation and usage.
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
 import hmac
 import itertools
 import json
 import logging
+import math
 import os
 import queue
 import random
@@ -96,8 +99,25 @@ DEFAULT_SETTINGS = {
     "vo": "gpu",               # gpu | drm
     "hwdec": "v4l2m2m-copy",
     "extra_mpv_args": "",      # editable in config.json only (not via web)
+    "power_enabled": True,     # long-press button => shut down
+    "power_pin": 3,            # GPIO3 can also wake a halted Pi
+    "power_hold": 3,           # seconds to hold
+    "hotspot_enabled": True,   # edit mode: make a Wi-Fi hotspot when no network
+    "hotspot_ssid": "PiSignage-Setup",
+    "hotspot_password": "",    # generated on first start
 }
 WEB_READONLY = {"extra_mpv_args"}
+
+
+def _hotspot_name(v):
+    v = str(v).strip()
+    return v if 1 <= len(v) <= 32 else _fail("hotspot name must be 1-32 characters")
+
+
+def _hotspot_pw(v):
+    v = str(v)
+    return v if v == "" or 8 <= len(v) <= 63 else _fail("hotspot password must be 8-63 characters")
+
 
 SETTING_RULES = {
     "edit_pin": lambda v: _choice(_int(v, 0, 99, "edit_pin"), ALLOWED_PINS, "edit_pin"),
@@ -114,6 +134,12 @@ SETTING_RULES = {
     "vo": lambda v: _choice(v, ("gpu", "drm"), "vo"),
     "hwdec": lambda v: str(v) if re.fullmatch(r"[a-z0-9_,\-]{1,40}", str(v)) else _fail("invalid hwdec"),
     "extra_mpv_args": lambda v: str(v)[:300],
+    "power_enabled": _bool,
+    "power_pin": lambda v: _choice(_int(v, 0, 99, "power_pin"), ALLOWED_PINS, "power_pin"),
+    "power_hold": lambda v: _int(v, 1, 10, "power_hold"),
+    "hotspot_enabled": _bool,
+    "hotspot_ssid": _hotspot_name,
+    "hotspot_password": _hotspot_pw,
 }
 
 
@@ -129,6 +155,23 @@ def clean_settings(d, base, from_web=False, lenient=False):
                 raise
             log.warning("ignoring invalid setting %s=%r", k, v)
     return out
+
+
+def reserved_pins(settings):
+    """Pins that cannot be used by triggers."""
+    r = {settings["edit_pin"]}
+    if settings["power_enabled"]:
+        r.add(settings["power_pin"])
+    return r
+
+
+def check_settings_pins(settings):
+    if settings["power_enabled"] and settings["power_pin"] == settings["edit_pin"]:
+        _fail("The power button and the edit-mode pin must be different pins")
+
+
+def new_password():
+    return "signage%04d" % random.randrange(10000)
 
 
 def media_type(name):
@@ -149,36 +192,80 @@ def valid_media_name(name):
     return name
 
 
+def clean_color(v, default):
+    if v in (None, ""):
+        return default
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", str(v)):
+        return str(v).lower()
+    _fail("colours must look like #1e293b")
+
+
+def clean_id(v):
+    s = re.sub(r"[^A-Za-z0-9_-]", "", str(v or ""))[:20]
+    return s or uuid.uuid4().hex[:8]
+
+
 def clean_item(d):
+    """A playlist entry: an image/video file ('media') or a text slide ('text')."""
+    kind = d.get("kind") or "media"
     dur = d.get("duration")
-    return {
-        "id": str(d.get("id") or uuid.uuid4().hex[:8]),
-        "file": valid_media_name(d.get("file")),
-        "duration": None if dur in (None, "") else _int(dur, 1, 86400, "duration"),
-        "enabled": _bool(d.get("enabled", True)),
-    }
+    item = {"id": clean_id(d.get("id")), "kind": kind,
+            "duration": None if dur in (None, "") else _int(dur, 1, 86400, "duration"),
+            "enabled": _bool(d.get("enabled", True))}
+    if kind == "media":
+        item.update(file=valid_media_name(d.get("file")),
+                    loop=_int(d.get("loop", 1), 1, 99, "loop"),
+                    mute=_bool(d.get("mute", False)))
+    elif kind == "text":
+        text = str(d.get("text", "")).replace("\r", "").strip()[:500]
+        if not text:
+            _fail("a text slide needs some text")
+        item.update(file=None, text=text, bg=clean_color(d.get("bg"), "#0f172a"),
+                    fg=clean_color(d.get("fg"), "#ffffff"))
+    else:
+        _fail("unknown playlist item type")
+    return item
 
 
-def clean_trigger(d, edit_pin):
+def clean_playlist(d, lenient=False):
+    items = []
+    for x in d.get("items", []):
+        try:
+            items.append(clean_item(x))
+        except ValueError:
+            if not lenient:
+                raise
+            log.warning("dropping invalid playlist entry %r", x)
+    return {"id": clean_id(d.get("id")), "name": str(d.get("name") or "").strip()[:40] or "Playlist",
+            "items": items}
+
+
+TRIGGER_ACTIONS = ("media", "next", "prev", "pause", "playlist")
+
+
+def clean_trigger(d, reserved):
     pin = _choice(_int(d.get("pin"), 0, 99, "pin"), ALLOWED_PINS, "pin")
-    if pin == edit_pin:
-        _fail(f"GPIO {pin} is the edit-mode pin and cannot be a trigger")
-    return {
-        "id": str(d.get("id") or uuid.uuid4().hex[:8]),
-        "pin": pin,
-        "file": valid_media_name(d.get("file")),
-        "mode": _choice(d.get("mode", "hold"), ("hold", "timed"), "mode"),
-        "duration": _int(d.get("duration", 10), 1, 86400, "duration"),
-        "enabled": _bool(d.get("enabled", True)),
-        "label": str(d.get("label", ""))[:40],
-    }
+    if pin in reserved:
+        _fail(f"GPIO {pin} is already used by the edit-mode pin or the power button")
+    action = _choice(d.get("action") or "media", TRIGGER_ACTIONS, "action")
+    t = {"id": clean_id(d.get("id")), "pin": pin, "action": action,
+         "enabled": _bool(d.get("enabled", True)), "label": str(d.get("label", ""))[:40],
+         "file": "", "mode": _choice(d.get("mode", "hold"), ("hold", "timed"), "mode"),
+         "duration": _int(d.get("duration", 10), 1, 86400, "duration"), "playlist": ""}
+    if action == "media":
+        t["file"] = valid_media_name(d.get("file"))
+    elif action == "playlist":
+        if not d.get("playlist"):
+            _fail("choose a playlist for the trigger")
+        t["playlist"] = clean_id(d.get("playlist"))
+    return t
 
 
-def clean_triggers(lst, edit_pin, lenient=False):
+def clean_triggers(lst, reserved, lenient=False):
     out, seen = [], set()
     for d in lst or []:
         try:
-            t = clean_trigger(d, edit_pin)
+            t = clean_trigger(d, reserved)
             if t["pin"] in seen:
                 _fail(f"GPIO {t['pin']} is used by more than one trigger")
         except ValueError:
@@ -198,10 +285,15 @@ class Config:
     def __init__(self, path=CONFIG_PATH):
         self.path = path
         self.lock = threading.RLock()
-        self.data = self._load()
+        self.data, changed = self._load()
+        if changed:
+            try:
+                self._save()
+            except OSError:
+                log.exception("could not write config")
 
     def _load(self):
-        raw = {}
+        raw, changed = {}, False
         try:
             raw = json.loads(self.path.read_text())
             if not isinstance(raw, dict):
@@ -216,14 +308,42 @@ class Config:
                 pass
             raw = {}
         settings = clean_settings(raw.get("settings"), DEFAULT_SETTINGS, lenient=True)
-        playlist = []
-        for d in raw.get("playlist", []):
-            try:
-                playlist.append(clean_item(d))
-            except ValueError:
-                log.warning("dropping invalid playlist entry %r", d)
-        triggers = clean_triggers(raw.get("triggers"), settings["edit_pin"], lenient=True)
-        return {"settings": settings, "playlist": playlist, "triggers": triggers}
+        try:
+            check_settings_pins(settings)
+        except ValueError:
+            log.warning("power button pin equals the edit pin - power button disabled")
+            settings["power_enabled"] = False
+        if not settings["hotspot_password"]:
+            settings["hotspot_password"], changed = new_password(), True
+
+        pls_raw = raw.get("playlists")
+        if not isinstance(pls_raw, list) or not pls_raw:       # migrate the old single playlist
+            pls_raw = [{"id": "main", "name": "Main", "items": raw.get("playlist", [])}]
+            changed = True
+        playlists, ids = [], set()
+        for p in pls_raw:
+            if isinstance(p, dict):
+                pl = clean_playlist(p, lenient=True)
+                if pl["id"] not in ids:
+                    ids.add(pl["id"])
+                    playlists.append(pl)
+        if not playlists:
+            playlists = [{"id": "main", "name": "Main", "items": []}]
+        active = raw.get("active_playlist")
+        if active not in {p["id"] for p in playlists}:
+            active = playlists[0]["id"]
+
+        triggers = clean_triggers(raw.get("triggers"), reserved_pins(settings), lenient=True)
+        known = raw.get("known_files")
+        if not isinstance(known, list) and not ("playlist" in raw or "playlists" in raw):
+            known, changed = [], True          # brand-new install: existing media joins the active playlist
+        elif not isinstance(known, list):      # upgrading an older config: keep the playlist exactly as it was
+            known = sorted({m["name"] for m in list_media()}
+                           | {i["file"] for p in playlists for i in p["items"] if i["kind"] == "media"}
+                           | {t["file"] for t in triggers if t["file"]})
+            changed = True
+        return ({"settings": settings, "playlists": playlists, "active_playlist": active,
+                 "triggers": triggers, "known_files": known}, changed)
 
     def _save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -242,57 +362,92 @@ class Config:
         with self.lock:
             return self.data["settings"][name]
 
+    def _playlist(self, pid):
+        for p in self.data["playlists"]:
+            if p["id"] == (pid or self.data["active_playlist"]):
+                return p
+        return self.data["playlists"][0]
+
     def set_settings(self, d):
         with self.lock:
             new = clean_settings(d, self.data["settings"], from_web=True)
-            triggers = clean_triggers(self.data["triggers"], new["edit_pin"])
+            check_settings_pins(new)
+            triggers = clean_triggers(self.data["triggers"], reserved_pins(new))
+            if not new["hotspot_password"]:
+                new["hotspot_password"] = new_password()
             self.data["settings"], self.data["triggers"] = new, triggers
             self._save()
 
-    def set_playlist(self, items):
+    def set_playlists(self, playlists, active):
         with self.lock:
-            out = []
-            for d in items:
-                it = clean_item(d)
-                if not (MEDIA_DIR / it["file"]).is_file():
-                    _fail(f"file not found: {it['file']}")
-                out.append(it)
-            self.data["playlist"] = out
+            if not isinstance(playlists, list) or not playlists:
+                _fail("at least one playlist is required")
+            out, ids = [], set()
+            for p in playlists:
+                pl = clean_playlist(p)
+                if pl["id"] in ids:
+                    _fail("duplicate playlist id")
+                ids.add(pl["id"])
+                for it in pl["items"]:
+                    if it["kind"] == "media" and not (MEDIA_DIR / it["file"]).is_file():
+                        _fail(f"file not found: {it['file']}")
+                out.append(pl)
+            self.data["playlists"] = out
+            self.data["active_playlist"] = active if active in ids else out[0]["id"]
+            self.data["triggers"] = [t for t in self.data["triggers"]
+                                     if t["action"] != "playlist" or t["playlist"] in ids]
             self._save()
 
     def set_triggers(self, items):
         with self.lock:
-            out = clean_triggers(items, self.data["settings"]["edit_pin"])
+            out = clean_triggers(items, reserved_pins(self.data["settings"]))
+            ids = {p["id"] for p in self.data["playlists"]}
             for t in out:
-                if not (MEDIA_DIR / t["file"]).is_file():
+                if t["action"] == "media" and not (MEDIA_DIR / t["file"]).is_file():
                     _fail(f"file not found: {t['file']}")
+                if t["action"] == "playlist" and t["playlist"] not in ids:
+                    _fail("the playlist chosen for a trigger no longer exists")
             self.data["triggers"] = out
             self._save()
 
-    def add_to_playlist(self, name):
+    def add_to_playlist(self, name, pid=None):
         with self.lock:
-            self.data["playlist"].append(clean_item({"file": name}))
+            self._playlist(pid)["items"].append(clean_item({"file": name}))
+            if name not in self.data["known_files"]:
+                self.data["known_files"].append(name)
             self._save()
 
     def remove_file(self, name):
         with self.lock:
-            self.data["playlist"] = [i for i in self.data["playlist"] if i["file"] != name]
+            for p in self.data["playlists"]:
+                p["items"] = [i for i in p["items"] if i.get("file") != name]
             self.data["triggers"] = [t for t in self.data["triggers"] if t["file"] != name]
+            self.data["known_files"] = [n for n in self.data["known_files"] if n != name]
             self._save()
 
     def sync_media(self):
-        """Edit mode only: drop entries whose file vanished, append unlisted files."""
+        """Edit mode only: drop entries whose file vanished; add brand-new files to the active playlist."""
         with self.lock:
             if not MEDIA_DIR.is_dir():
                 return
-            files = [m["name"] for m in list_media()]
-            names = set(files)
-            pl = [i for i in self.data["playlist"] if i["file"] in names]
-            listed = {i["file"] for i in pl}
-            pl += [clean_item({"file": n}) for n in files if n not in listed]
-            tr = [t for t in self.data["triggers"] if t["file"] in names]
-            if pl != self.data["playlist"] or tr != self.data["triggers"]:
-                self.data["playlist"], self.data["triggers"] = pl, tr
+            names = {m["name"] for m in list_media()}
+            changed = False
+            for p in self.data["playlists"]:
+                keep = [i for i in p["items"] if i["kind"] != "media" or i["file"] in names]
+                if len(keep) != len(p["items"]):
+                    p["items"], changed = keep, True
+            tr = [t for t in self.data["triggers"] if t["action"] != "media" or t["file"] in names]
+            if len(tr) != len(self.data["triggers"]):
+                self.data["triggers"], changed = tr, True
+            known = set(self.data["known_files"])
+            new = sorted(names - known)
+            if new:
+                act = self._playlist(None)
+                act["items"] += [clean_item({"file": n}) for n in new]
+            kn = sorted((known & names) | set(new))
+            if kn != sorted(known):
+                self.data["known_files"], changed = kn, True
+            if changed:
                 self._save()
 
 
@@ -504,7 +659,7 @@ def make_card(path, size, title, lines):
     d.text((m + w // 25, y), title, font=ft, fill="#f1f5f9")
     y += h // 7
     for ln in lines:
-        d.text((m + w // 25, y), ln, font=fl, fill="#94a3b8" if not ln.startswith("http") else "#38bdf8")
+        d.text((m + w // 25, y), ln, font=fl, fill="#38bdf8" if "http://" in ln else "#94a3b8")
         y += h // 16
     img.save(path, "PNG")
     return True
@@ -566,18 +721,335 @@ def edit_pin_grounded(pin, samples=8, interval=0.04):
 
 
 # --------------------------------------------------------------------------
+# Text slides
+# --------------------------------------------------------------------------
+def _wrap_text(text, font, max_w):
+    lines = []
+    for para in text.split("\n"):
+        words, cur = para.split(), ""
+        if not words:
+            lines.append("")
+            continue
+        for w in words:
+            while font.getlength(w) > max_w and len(w) > 1:     # a single over-long word
+                k = len(w) - 1
+                while k > 1 and font.getlength(w[:k]) > max_w:
+                    k -= 1
+                if cur:
+                    lines.append(cur)
+                    cur = ""
+                lines.append(w[:k])
+                w = w[k:]
+            trial = f"{cur} {w}".strip()
+            if cur and font.getlength(trial) > max_w:
+                lines.append(cur)
+                cur = w
+            else:
+                cur = trial
+        lines.append(cur)
+    return lines
+
+
+def render_text_slide(item, target, rotate):
+    """Render a text slide to a PNG sized for the screen (cached in RUN_DIR). Returns its path."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        raise RuntimeError("Pillow is not installed (sudo apt install python3-pil)")
+    w, h = target
+    if rotate in (90, 270):
+        w, h = h, w
+    key = hashlib.sha1(json.dumps([item["text"], item["bg"], item["fg"], w, h]).encode()).hexdigest()[:12]
+    path = RUN_DIR / f"ts_{key}.png"
+    if path.exists():
+        return path
+
+    def font(px):
+        for p in FONT_PATHS:
+            try:
+                return ImageFont.truetype(p, px)
+            except OSError:
+                pass
+        return ImageFont.load_default()
+
+    box_w, box_h = int(w * 0.84), int(h * 0.80)
+    chosen = None
+    for px in range(int(h * 0.28), 15, -6):             # biggest text that fits
+        f = font(px)
+        lines = _wrap_text(item["text"], f, box_w)
+        lh = int(px * 1.25)
+        if lh * len(lines) <= box_h:
+            chosen = (f, lines, lh)
+            break
+    if chosen is None:
+        f = font(16)
+        chosen = (f, _wrap_text(item["text"], f, box_w)[: max(1, box_h // 20)], 20)
+    f, lines, lh = chosen
+    img = Image.new("RGB", (w, h), item["bg"])
+    d = ImageDraw.Draw(img)
+    y = (h - lh * len(lines)) // 2
+    for ln in lines:
+        d.text(((w - f.getlength(ln)) / 2, y), ln, font=f, fill=item["fg"])
+        y += lh
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    img.save(path, "PNG")
+    return path
+
+
+# --------------------------------------------------------------------------
+# systemd watchdog heartbeat
+# --------------------------------------------------------------------------
+_last_beat = 0.0
+
+
+def sd_notify(msg):
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr[0] == "@":
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.connect(addr)
+            s.sendall(msg.encode())
+    except OSError:
+        pass
+
+
+def beat():
+    """Tell systemd we are alive (called from every loop; sent at most once a second)."""
+    global _last_beat
+    now = time.monotonic()
+    if now - _last_beat >= 1.0:
+        _last_beat = now
+        sd_notify("WATCHDOG=1")
+
+
+# --------------------------------------------------------------------------
+# Wi-Fi setup hotspot (NetworkManager / nmcli)
+# --------------------------------------------------------------------------
+HOTSPOT_CON = "PiSignage-Hotspot"
+
+
+def _nm(*args, timeout=25):
+    try:
+        return subprocess.run(["nmcli", *args], capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def _split_t(line, n):
+    """Split a line of `nmcli -t` output on unescaped colons into at most n fields."""
+    parts, cur, i = [], "", 0
+    while i < len(line):
+        c = line[i]
+        if c == "\\" and i + 1 < len(line):
+            cur += line[i + 1]
+            i += 2
+            continue
+        if c == ":" and len(parts) < n - 1:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    parts.append(cur)
+    return parts
+
+
+def wifi_status():
+    out = _nm("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device")
+    for line in out.stdout.splitlines():
+        p = _split_t(line, 4)
+        if len(p) == 4 and p[1] == "wifi":
+            up = p[2] == "connected"
+            return {"dev": p[0], "connected": up and p[3] != HOTSPOT_CON,
+                    "hotspot": up and p[3] == HOTSPOT_CON, "connection": p[3] if up else ""}
+    return {"dev": None, "connected": False, "hotspot": False, "connection": ""}
+
+
+def wifi_ip(dev):
+    r = _nm("-g", "IP4.ADDRESS", "device", "show", dev)
+    lines = r.stdout.strip().splitlines()
+    return lines[0].split("/")[0].strip() if lines and lines[0].strip() else None
+
+
+def wifi_scan(dev):
+    r = _nm("-t", "-f", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "ifname", dev, "--rescan", "yes", timeout=40)
+    best = {}
+    for line in r.stdout.splitlines():
+        p = _split_t(line, 3)
+        if len(p) != 3 or not p[0]:
+            continue
+        try:
+            sig = int(p[1])
+        except ValueError:
+            sig = 0
+        if p[0] not in best or sig > best[p[0]]["signal"]:
+            best[p[0]] = {"ssid": p[0], "signal": sig, "secure": bool(p[2].strip())}
+    return sorted(best.values(), key=lambda n: -n["signal"])
+
+
+def delete_hotspot_profile():
+    if shutil.which("nmcli"):
+        _nm("connection", "delete", HOTSPOT_CON)
+
+
+class WifiManager:
+    """Edit mode only: if no Wi-Fi connection appears, open a setup hotspot so the
+    Wi-Fi name/password can be entered from a phone."""
+    GRACE = 45  # seconds without a connection before the hotspot starts
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.available = shutil.which("nmcli") is not None
+        self.stop_evt = threading.Event()
+        self.lock = threading.RLock()
+        self.dev, self.client, self.hotspot = None, False, False
+        self.connection, self.ip = "", None
+        self.networks, self.last_result, self.busy = [], "", False
+        self.t0 = time.monotonic()
+
+    def state(self):
+        s = self.cfg.snapshot()["settings"]
+        return {"available": self.available and self.dev is not None, "connected": self.client,
+                "connection": self.connection, "hotspot": self.hotspot, "hotspot_ssid": s["hotspot_ssid"],
+                "hotspot_password": s["hotspot_password"], "ip": self.ip, "networks": list(self.networks),
+                "busy": self.busy, "message": self.last_result}
+
+    def poll(self):
+        st = wifi_status()
+        with self.lock:
+            self.dev, self.client, self.hotspot, self.connection = st["dev"], st["connected"], st["hotspot"], st["connection"]
+            self.ip = wifi_ip(self.dev) if self.dev and (self.client or self.hotspot) else None
+        return st
+
+    def loop(self):
+        if not self.available:
+            log.info("nmcli not found - Wi-Fi setup hotspot disabled")
+            return
+        delete_hotspot_profile()
+        while not self.stop_evt.is_set():
+            try:
+                self.poll()
+                if self.dev is None:
+                    pass
+                elif self.client:
+                    self.t0 = time.monotonic()
+                elif (not self.hotspot and not self.busy and self.cfg.setting("hotspot_enabled")
+                      and time.monotonic() - self.t0 > self.GRACE):
+                    self.start_hotspot()
+            except Exception:
+                log.exception("wifi manager")
+            self.stop_evt.wait(5)
+
+    def scan(self):
+        if self.dev and not self.hotspot:       # scanning while the hotspot is up is unreliable
+            try:
+                self.networks = wifi_scan(self.dev)
+            except Exception:
+                log.exception("wifi scan")
+
+    def start_hotspot(self):
+        s = self.cfg.snapshot()["settings"]
+        self.scan()                              # remember nearby networks for the setup page
+        log.warning("no Wi-Fi connection - starting setup hotspot %r", s["hotspot_ssid"])
+        _nm("connection", "delete", HOTSPOT_CON)
+        r = _nm("device", "wifi", "hotspot", "ifname", self.dev, "con-name", HOTSPOT_CON,
+                "ssid", s["hotspot_ssid"], "password", s["hotspot_password"], timeout=40)
+        if r.returncode != 0:
+            log.error("hotspot failed: %s", (r.stderr or r.stdout).strip())
+            self.t0 = time.monotonic()           # try again after another grace period
+            return
+        _nm("connection", "modify", HOTSPOT_CON, "connection.autoconnect", "no")
+        self.poll()
+
+    def stop_hotspot(self):
+        _nm("connection", "down", HOTSPOT_CON)
+        delete_hotspot_profile()
+
+    def connect(self, ssid, password):
+        ssid, password = str(ssid or "").strip(), str(password or "")
+        if not 1 <= len(ssid) <= 32:
+            _fail("The network name must be 1-32 characters")
+        if password and not 8 <= len(password) <= 63:
+            _fail("A Wi-Fi password must be 8-63 characters (leave it empty for an open network)")
+        if not self.available or not self.dev:
+            _fail("No Wi-Fi adapter was found")
+        if self.busy:
+            _fail("Already connecting - please wait a moment")
+        self.busy, self.last_result = True, f"Connecting to {ssid}..."
+        threading.Thread(target=self._connect, args=(ssid, password), daemon=True).start()
+
+    def _connect(self, ssid, password):
+        try:
+            time.sleep(2)                        # let the HTTP answer reach the phone first
+            if self.hotspot:
+                self.stop_hotspot()
+            args = ["device", "wifi", "connect", ssid, "ifname", self.dev]
+            if password:
+                args += ["password", password]
+            r = _nm(*args, timeout=60)
+            if r.returncode == 0:
+                self.last_result = f"Connected to {ssid}."
+                log.info("connected to Wi-Fi %r", ssid)
+            else:
+                self.last_result = "Could not connect: " + (r.stderr or r.stdout).strip()[:150]
+                log.warning(self.last_result)
+                _nm("connection", "delete", ssid)
+                self.t0 = time.monotonic() - self.GRACE + 10   # bring the hotspot back soon
+        except Exception:
+            log.exception("wifi connect")
+        finally:
+            self.busy = False
+            try:
+                self.poll()
+            except Exception:
+                pass
+
+    def shutdown(self):
+        self.stop_evt.set()
+        if self.available:
+            if self.hotspot:
+                _nm("connection", "down", HOTSPOT_CON)
+            delete_hotspot_profile()
+
+
+# --------------------------------------------------------------------------
 # mpv wrapper (JSON IPC)
 # --------------------------------------------------------------------------
+_MPV_VER = None
+
+
+def mpv_version():
+    """(major, minor) of the installed mpv; assumes a recent one if it cannot be read."""
+    global _MPV_VER
+    if _MPV_VER is None:
+        try:
+            out = subprocess.run(["mpv", "--version"], capture_output=True, text=True, timeout=10).stdout
+            m = re.search(r"mpv[ -]v?(\d+)\.(\d+)", out)
+            _MPV_VER = (int(m[1]), int(m[2])) if m else (0, 40)
+        except Exception:
+            _MPV_VER = (0, 40)
+    return _MPV_VER
+
+
 def build_mpv_args(s, plan, sock, level=0):
     """level 0 = configured, 1 = no forced drm-mode, 2 = software fallback (vo=drm, no hwdec)."""
     vo = s["vo"] if level < 2 else "drm"
     hw = s["hwdec"] if level < 2 else "no"
-    a = ["mpv", "--idle=yes", "--force-window=yes", "--fs", "--no-terminal", "--no-osc",
+    a = ["mpv", "--idle=yes", "--force-window=yes", "--fs", "--input-terminal=no", "--no-osc",
          "--osd-level=0", "--no-input-default-bindings", "--input-vo-keyboard=no",
          f"--input-ipc-server={sock}", "--image-display-duration=inf", "--loop-file=no",
          "--keep-open=no", "--audio-display=no", "--msg-level=all=warn", "--profile=fast",
          "--demuxer-max-bytes=24MiB", "--demuxer-max-back-bytes=4MiB",
-         f"--vo={vo}", f"--hwdec={hw}", f"--background={s['background']}"]
+         "--osd-font-size=48", "--osd-align-x=center", "--osd-align-y=center",
+         f"--vo={vo}", f"--hwdec={hw}"]
+    if mpv_version() >= (0, 38):
+        # mpv 0.38+: --background only picks the type; the colour is --background-color
+        a += ["--background=color", f"--background-color={s['background']}"]
+    else:
+        a.append(f"--background={s['background']}")
     if vo == "gpu":
         a.append("--gpu-context=drm")
     a.append(f"--drm-device=/dev/dri/card{plan['card']}")
@@ -633,6 +1105,7 @@ class MPV:
             return False
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and self.proc.poll() is None:
+            beat()
             if self.sock_path.exists():
                 try:
                     s_ = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -748,12 +1221,26 @@ class MPV:
         except queue.Empty:
             return None
 
-    def load(self, path, loop=False, timeout=25):
-        """Load a file, replacing whatever is showing. True once it is on screen."""
+    def set_prop(self, name, value):
+        """Best-effort property change (never raises)."""
+        try:
+            self.cmd("set_property", name, value, timeout=3)
+            return True
+        except Exception:
+            return False
+
+    def load(self, path, loop="no", mute=None, paused=False, timeout=25):
+        """Load a file, replacing whatever is showing. True once it is on screen.
+        loop: "no", "inf" or a number of EXTRA repeats; mute: per-file mute; paused: freeze on the first frame."""
         while not self.events.empty():
             self.events.get_nowait()
+        if isinstance(loop, bool):
+            loop = "inf" if loop else "no"
+        self.set_prop("pause", False)
+        if mute is not None:
+            self.set_prop("mute", bool(mute))
         try:
-            self.cmd("set_property", "loop-file", "inf" if loop else "no")
+            self.cmd("set_property", "loop-file", str(loop))
             self.cmd("loadfile", str(path), "replace")
         except Exception as e:
             log.warning("loadfile failed: %s", e)
@@ -761,6 +1248,7 @@ class MPV:
         started = False
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            beat()
             ev = self.get_event(0.25)
             if ev is None:
                 if not self.alive():
@@ -770,6 +1258,8 @@ class MPV:
             if name == "start-file":
                 started = True
             elif name == "file-loaded":
+                if paused:
+                    self.set_prop("pause", True)
                 return True
             elif name == "end-file" and started:
                 log.warning("cannot play %s (%s)", Path(path).name, ev.get("reason"))
@@ -781,13 +1271,23 @@ class MPV:
 # --------------------------------------------------------------------------
 # GPIO triggers
 # --------------------------------------------------------------------------
+POWERING_OFF = threading.Event()
+POWEROFF_CMD = ["systemctl", "poweroff"]
+
+
 class TriggerManager:
+    """Pins that, when grounded, either show a media file (hold/timed) or run an action
+    (next / prev / pause / switch playlist)."""
+    SIMPLE = ("next", "prev", "pause", "playlist")
+
     def __init__(self):
         self.lock = threading.Lock()
         self.buttons = {}
         self.by_pin = {}
-        self.active = []        # pins currently grounded, oldest first
+        self.active = []        # media-trigger pins currently grounded, oldest first
         self.consumed = set()   # timed triggers already shown for this press
+        self.commands = collections.deque(maxlen=8)
+        self.last_cmd = 0.0
         self.event = threading.Event()
         self.armed_for = None   # pin set we last tried to arm (avoids retry/log spam)
 
@@ -814,9 +1314,9 @@ class TriggerManager:
                 b.when_pressed = lambda p=pin: self._pressed(p)
                 b.when_released = lambda p=pin: self._released(p)
                 self.buttons[pin] = b
-                if b.is_pressed:
+                if b.is_pressed and wanted[pin]["action"] == "media":
                     self._pressed(pin)
-                log.info("trigger armed on GPIO %d", pin)
+                log.info("trigger armed on GPIO %d (%s)", pin, wanted[pin]["action"])
             except Exception:
                 log.exception("cannot use GPIO %s as trigger", pin)
 
@@ -829,13 +1329,22 @@ class TriggerManager:
         self.buttons = {}
         with self.lock:
             self.active, self.consumed = [], set()
+            self.commands.clear()
 
     def _pressed(self, pin):
         with self.lock:
-            self.consumed.discard(pin)
-            if pin in self.active:
-                self.active.remove(pin)
-            self.active.append(pin)
+            t = self.by_pin.get(pin)
+            if t and t["action"] in self.SIMPLE:
+                now = time.monotonic()
+                if now - self.last_cmd < 0.25:
+                    return
+                self.last_cmd = now
+                self.commands.append({"action": t["action"], "playlist": t.get("playlist")})
+            else:
+                self.consumed.discard(pin)
+                if pin in self.active:
+                    self.active.remove(pin)
+                self.active.append(pin)
         log.info("GPIO %d grounded", pin)
         self.event.set()
 
@@ -847,17 +1356,114 @@ class TriggerManager:
         self.event.set()
 
     def current(self):
-        """Newest grounded trigger that still wants to be shown."""
+        """Newest grounded media trigger that still wants to be shown."""
         with self.lock:
             for pin in reversed(self.active):
-                if pin not in self.consumed and pin in self.by_pin:
-                    return dict(self.by_pin[pin])
+                t = self.by_pin.get(pin)
+                if pin not in self.consumed and t and t["action"] == "media":
+                    return dict(t)
         return None
 
     def consume(self, pin):
         with self.lock:
             if pin in self.active:
                 self.consumed.add(pin)
+
+    def pop_command(self):
+        with self.lock:
+            return self.commands.popleft() if self.commands else None
+
+    def has_command(self):
+        with self.lock:
+            return bool(self.commands)
+
+    def clear_commands(self):
+        with self.lock:
+            self.commands.clear()
+
+
+# --------------------------------------------------------------------------
+# Power button
+# --------------------------------------------------------------------------
+class PowerButton:
+    """Hold a button on power_pin to shut the Pi down. On GPIO3 a short press
+    wakes a halted Pi again (built-in Raspberry Pi behaviour)."""
+
+    def __init__(self, get_mpv):
+        self.get_mpv = get_mpv
+        self.btn = None
+        self.pin, self.hold = None, 3
+        self.holding = False
+        self.lock = threading.Lock()
+
+    def start(self, settings):
+        if not settings["power_enabled"]:
+            return
+        self.pin, self.hold = settings["power_pin"], settings["power_hold"]
+        try:
+            from gpiozero import Button
+            self.btn = Button(self.pin, pull_up=True, bounce_time=0.05)
+            self.btn.when_pressed = self._down
+            log.info("power button on GPIO %d (hold %d s to shut down)", self.pin, self.hold)
+        except Exception as e:
+            log.warning("power button unavailable: %s", e)
+
+    def stop(self):
+        if self.btn:
+            try:
+                self.btn.close()
+            except Exception:
+                pass
+            self.btn = None
+
+    def pressed(self):
+        return bool(self.btn and self.btn.is_pressed)
+
+    def _down(self):
+        with self.lock:
+            if self.holding or POWERING_OFF.is_set():
+                return
+            self.holding = True
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _osd(self, text):
+        mpv = self.get_mpv()
+        if mpv and mpv.alive():
+            try:
+                mpv.cmd("show-text", text, 700, timeout=2)
+            except Exception:
+                pass
+
+    def _watch(self):
+        t0 = time.monotonic()
+        try:
+            while self.pressed():
+                el = time.monotonic() - t0
+                if el >= self.hold:
+                    self.power_off()
+                    return
+                if el >= 0.6:
+                    self._osd(f"Hold to power off...  {math.ceil(self.hold - el)}")
+                time.sleep(0.2)
+        finally:
+            self.holding = False
+
+    def power_off(self):
+        POWERING_OFF.set()
+        log.warning("power button held for %d s - shutting down", self.hold)
+        mpv = self.get_mpv()
+        try:
+            if mpv and mpv.alive():
+                lines = ["Wait until the green LED stops blinking,", "then it is safe to unplug the power."]
+                if self.pin == 3:
+                    lines.append("To switch on again, press the power button briefly.")
+                card = RUN_DIR / "poweroff.png"
+                if make_card(card, mpv.plan["target"], "Shutting down...", lines):
+                    mpv.load(card, timeout=10)
+        except Exception:
+            log.exception("power-off card")
+        time.sleep(2.0)
+        subprocess.Popen(POWEROFF_CMD)
 
 
 # --------------------------------------------------------------------------
@@ -870,6 +1476,8 @@ class Player:
         self.triggers = TriggerManager()
         self.stopping = threading.Event()
         self.card_key = None
+        self.paused = False
+        self.active_id = cfg.snapshot()["active_playlist"]
 
     def shutdown(self):
         self.stopping.set()
@@ -883,47 +1491,81 @@ class Player:
         if make_card(card, self.mpv.plan["target"], title, lines) and self.mpv.load(card):
             self.card_key = key
 
-    def wait_media(self, kind, seconds, abort, loop=False):
-        """Wait until the current media is finished. Returns done/abort/stop/dead/timeout/error."""
+    def switch_playlist(self, pid):
+        if any(p["id"] == pid for p in self.cfg.snapshot()["playlists"]):
+            log.info("switching to playlist %s", pid)
+            self.active_id, self.paused = pid, False
+
+    def build_queue(self, s):
+        pl = next((p for p in s["playlists"] if p["id"] == self.active_id), None) or s["playlists"][0]
+        items = [i for i in pl["items"] if i["enabled"] and
+                 (i["kind"] == "text" or (MEDIA_DIR / i["file"]).is_file())]
+        if s["settings"]["shuffle"]:
+            random.shuffle(items)
+        return items, pl["name"]
+
+    def wait_media(self, kind, seconds, abort, loops=1, loop=False, nav=True):
+        """Wait until the current media has finished.
+        Returns done/abort/stop/dead/timeout/error, or next/prev/switch (GPIO actions)."""
         if kind == "image":
             end = time.monotonic() + (seconds if seconds else float("inf"))
-            while True:
-                if self.stopping.is_set():
-                    return "stop"
-                if not self.mpv.alive():
-                    return "dead"
-                if abort():
-                    return "abort"
-                remaining = end - time.monotonic()
-                if remaining <= 0:
-                    return "done"
-                self.triggers.event.clear()
-                if abort():
-                    return "abort"
-                self.triggers.event.wait(min(0.5, remaining))
-        dur = self.mpv.get_prop("duration")
-        limit = float("inf") if loop else (dur + 30 if isinstance(dur, (int, float)) and dur > 0 else 6 * 3600)
-        end = time.monotonic() + limit
+        else:
+            dur = self.mpv.get_prop("duration")
+            if loop:
+                limit = float("inf")
+            elif isinstance(dur, (int, float)) and dur > 0:
+                limit = dur * max(1, loops) + 30
+            else:
+                limit = 6 * 3600
+            end = time.monotonic() + limit
+        last = time.monotonic()
         while True:
-            if self.stopping.is_set():
+            beat()
+            now = time.monotonic()
+            if nav and self.paused:
+                end += now - last          # the clock stands still while paused
+            last = now
+            if self.stopping.is_set() or POWERING_OFF.is_set():
                 return "stop"
             if not self.mpv.alive():
                 return "dead"
             if abort():
                 return "abort"
-            ev = self.mpv.get_event(0.25)
-            if ev and ev.get("event") == "end-file":
-                return "done" if ev.get("reason") == "eof" else "error"
-            if time.monotonic() > end:
+            if nav:
+                cmd = self.triggers.pop_command()
+                if cmd:
+                    a = cmd["action"]
+                    if a == "pause":
+                        self.paused = not self.paused
+                        log.info("paused" if self.paused else "resumed")
+                        if kind == "video":
+                            self.mpv.set_prop("pause", self.paused)
+                    elif a == "playlist":
+                        self.switch_playlist(cmd["playlist"])
+                        return "switch"
+                    else:
+                        return a           # "next" or "prev"
+            if now >= end:
+                if kind == "image":
+                    return "done"
                 log.warning("video did not finish in time - skipping")
                 return "timeout"
+            if kind == "image":
+                self.triggers.event.clear()
+                if abort() or self.triggers.has_command():
+                    continue
+                self.triggers.event.wait(min(0.5, end - now))
+            else:
+                ev = self.mpv.get_event(0.25)
+                if ev and ev.get("event") == "end-file":
+                    return "done" if ev.get("reason") == "eof" else "error"
 
     def show_trigger(self, trig):
         pin, name = trig["pin"], trig["file"]
         path, kind = MEDIA_DIR / name, media_type(name)
         hold = trig["mode"] == "hold"
         self.card_key = None
-        if not path.is_file() or not self.mpv.load(path, loop=hold and kind == "video"):
+        if not path.is_file() or not self.mpv.load(path, loop="inf" if hold and kind == "video" else "no", mute=False):
             self.triggers.consume(pin)
             return
         log.info("trigger GPIO %d -> %s (%s)", pin, name, trig["mode"])
@@ -931,17 +1573,18 @@ class Player:
             def abort():
                 cur = self.triggers.current()
                 return cur is None or cur["pin"] != pin
-            self.wait_media(kind, None, abort, loop=True)
+            self.wait_media(kind, None, abort, loop=True, nav=False)
         else:
             def abort():
                 cur = self.triggers.current()
                 return cur is not None and cur["pin"] != pin
-            self.wait_media(kind, trig["duration"], abort)
+            self.wait_media(kind, trig["duration"], abort, nav=False)
             self.triggers.consume(pin)
+        self.triggers.clear_commands()
 
     def run_triggers(self):
         handled = False
-        while not self.stopping.is_set() and self.mpv.alive():
+        while not self.stopping.is_set() and not POWERING_OFF.is_set() and self.mpv.alive():
             trig = self.triggers.current()
             if not trig:
                 break
@@ -951,62 +1594,102 @@ class Player:
 
     def idle_wait(self, seconds):
         end = time.monotonic() + seconds
-        while time.monotonic() < end and not self.stopping.is_set():
+        while time.monotonic() < end and not self.stopping.is_set() and not POWERING_OFF.is_set():
+            beat()
             if self.run_triggers():
                 return
+            cmd = self.triggers.pop_command()
+            if cmd and cmd["action"] == "playlist":
+                self.switch_playlist(cmd["playlist"])
+                return
             self.triggers.event.clear()
-            if self.triggers.current():
+            if self.triggers.current() or self.triggers.has_command():
                 continue
             self.triggers.event.wait(0.5)
 
-    def play_item(self, item, settings):
-        name = item["file"]
-        path = MEDIA_DIR / name
-        if not path.is_file() or not self.mpv.load(path):
+    def play_item(self, item, s):
+        if item["kind"] == "text":
+            try:
+                path = render_text_slide(item, self.mpv.plan["target"], s["settings"]["rotate"])
+            except Exception as e:
+                log.warning("cannot render text slide: %s", e)
+                return "error"
+            kind = "image"
+        else:
+            path, kind = MEDIA_DIR / item["file"], media_type(item["file"])
+        if not Path(path).is_file():
+            return "error"
+        loops = item.get("loop", 1) if kind == "video" else 1
+        paused_video = self.paused and kind == "video"
+        if not self.mpv.load(path, loop=str(loops - 1) if loops > 1 else "no",
+                             mute=bool(item.get("mute")) and kind == "video", paused=paused_video):
             return "error"
         self.card_key = None
-        has_trigger = lambda: self.triggers.current() is not None
-        if media_type(name) == "image":
-            return self.wait_media("image", item.get("duration") or settings["image_duration"], has_trigger)
-        return self.wait_media("video", None, has_trigger)
+        interrupted = lambda: self.triggers.current() is not None
+        if kind == "image":
+            return self.wait_media("image", item.get("duration") or s["settings"]["image_duration"], interrupted)
+        return self.wait_media("video", None, interrupted, loops=loops)
 
     # -- main loop ---------------------------------------------------------
     def run(self):
+        queue_, idx, fails, name = [], 0, 0, ""
         while not self.stopping.is_set():
+            beat()
+            if POWERING_OFF.is_set():
+                self.stopping.wait(1)
+                continue
             if not self.mpv.alive():
                 if not self.mpv.start():
                     delay = min(30, 2 * max(1, self.mpv.fail_count))
                     log.warning("display not ready, retrying in %ds", delay)
-                    self.stopping.wait(delay)
+                    for _ in range(delay):
+                        beat()
+                        if self.stopping.wait(1):
+                            break
                     continue
                 self.card_key = None
             s = self.cfg.snapshot()
             self.triggers.configure(s["triggers"])
-            items = [i for i in s["playlist"] if i["enabled"] and (MEDIA_DIR / i["file"]).is_file()]
-            if s["settings"]["shuffle"]:
-                random.shuffle(items)
-            if not items:
+            if not queue_:
+                queue_, name = self.build_queue(s)
+                idx, fails = 0, 0
+            if not queue_:
                 pin = s["settings"]["edit_pin"]
-                self.show_card("empty", "No media to play", [
+                self.show_card(("empty", self.active_id), "No media to play", [
+                    f"The playlist '{name}' has nothing to show yet.",
                     "Connect GPIO %d (pin %d) to a GND pin," % (pin, PHYS.get(pin, 0)),
-                    "reboot, then open the web page shown on screen",
-                    "to upload images and videos."])
+                    "reboot, then open the web page shown on screen."])
                 self.idle_wait(5)
                 continue
-            i, failures = 0, 0
-            while i < len(items) and not self.stopping.is_set() and self.mpv.alive():
-                self.run_triggers()
-                res = self.play_item(items[i], s["settings"])
-                if res == "abort":
-                    continue            # a trigger fired: show it, then replay this item
-                if res == "error":
-                    failures += 1
-                i += 1
-            if items and failures == len(items) and self.mpv.alive():
+            if idx >= len(queue_):
+                idx = 0
+                if s["settings"]["shuffle"]:
+                    queue_, name = self.build_queue(s)
+                    if not queue_:
+                        continue
+            if idx < 0:
+                idx = len(queue_) - 1
+            self.run_triggers()
+            res = self.play_item(queue_[idx], s)
+            if res == "abort":
+                continue                    # a trigger fired: show it, then replay this item
+            if res == "switch":
+                queue_ = []
+                continue
+            if res == "prev":
+                idx, fails = idx - 1, 0
+                continue
+            if res == "next":
+                idx, fails = idx + 1, 0
+                continue
+            fails = fails + 1 if res == "error" else 0
+            idx += 1
+            if fails >= len(queue_) and self.mpv.alive() and not self.stopping.is_set():
                 self.show_card("broken", "Cannot play the media", [
                     "Every item failed to load. Check the files in the web UI",
                     "(videos should be H.264, 1080p or lower, 30 fps)."])
                 self.idle_wait(10)
+                fails = 0
         self.triggers.close()
         self.mpv.stop()
 
@@ -1017,8 +1700,9 @@ class Player:
 class EditDisplay:
     """Keeps an info card (with the web address) on screen and handles previews."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, wifi=None):
         self.cfg = cfg
+        self.wifi = wifi
         self.mpv = MPV(cfg)
         self.lock = threading.RLock()
         self.stop_evt = threading.Event()
@@ -1026,45 +1710,62 @@ class EditDisplay:
         self.preview_until = 0
         self.timer = None
 
+    def card_content(self):
+        port = self.cfg.setting("web_port")
+        suffix = "" if port == 80 else f":{port}"
+        w = self.wifi.state() if self.wifi else None
+        if w and w["hotspot"]:
+            hip = w["ip"] or "10.42.0.1"
+            return (("hotspot", w["hotspot_ssid"], w["hotspot_password"], hip), "EDIT MODE - Wi-Fi setup", [
+                "No Wi-Fi network was found, so this device made its own.",
+                "",
+                f"1. On your phone, join Wi-Fi:  {w['hotspot_ssid']}",
+                f"    password:  {w['hotspot_password']}",
+                f"2. Then open  http://{hip}{suffix}/wifi",
+                "    and enter your Wi-Fi name and password.",
+                "",
+                f"(Or just upload media at http://{hip}{suffix})"])
+        ip, host = local_ip(), socket.gethostname()
+        return (("edit", ip, host, suffix), "EDIT MODE", [
+            "Open this address in a browser on the same network:",
+            f"http://{ip}{suffix}" if ip else "Waiting for network...",
+            f"or  http://{host}.local{suffix}",
+            "",
+            "When finished: remove the jumper and press 'Start playback'",
+            "in the web page (or just reboot)."])
+
     def refresh_card(self, force=False):
         with self.lock:
-            if not self.mpv.alive():
+            if not self.mpv.alive() or POWERING_OFF.is_set():
                 return
-            ip, host = local_ip(), socket.gethostname()
-            port = self.cfg.setting("web_port")
-            suffix = "" if port == 80 else f":{port}"
-            key = (ip, host, suffix)
+            key, title, lines = self.card_content()
             if key == self.last_key and not force:
                 return
-            lines = ["Open this address in a browser on the same network:"]
-            lines.append(f"http://{ip}{suffix}" if ip else "Waiting for network...")
-            lines.append(f"or  http://{host}.local{suffix}")
-            lines += ["", "When finished: remove the jumper and press 'Start playback'", "in the web page (or just reboot)."]
             card = RUN_DIR / "card.png"
-            if make_card(card, self.mpv.plan["target"], "EDIT MODE", lines) and self.mpv.load(card):
+            if make_card(card, self.mpv.plan["target"], title, lines) and self.mpv.load(card):
                 self.last_key = key
 
     def loop(self):
         while not self.stop_evt.is_set():
             try:
-                if not self.mpv.alive():
-                    self.last_key = None
-                    if not self.mpv.start():
-                        self.stop_evt.wait(min(30, 2 * max(1, self.mpv.fail_count)))
-                        continue
-                if time.monotonic() >= self.preview_until:
-                    self.refresh_card()
+                if not POWERING_OFF.is_set():
+                    if not self.mpv.alive():
+                        self.last_key = None
+                        if not self.mpv.start():
+                            self.stop_evt.wait(min(30, 2 * max(1, self.mpv.fail_count)))
+                            continue
+                    if time.monotonic() >= self.preview_until:
+                        self.refresh_card()
             except Exception:
                 log.exception("edit display loop")
             self.stop_evt.wait(5)
         self.mpv.stop()
 
-    def preview(self, name, seconds=20):
-        path, kind = MEDIA_DIR / name, media_type(name)
+    def preview_path(self, path, kind, seconds=20):
         with self.lock:
             if not self.mpv.alive():
                 raise RuntimeError("the screen is not ready (is a monitor connected?)")
-            if not self.mpv.load(path, loop=(kind == "video")):
+            if not self.mpv.load(path, loop="inf" if kind == "video" else "no", mute=False):
                 raise RuntimeError("could not play this file")
             self.preview_until = time.monotonic() + seconds
             if self.timer:
@@ -1078,7 +1779,7 @@ class EditDisplay:
         self.refresh_card(force=True)
 
 
-def create_app(cfg, meta, display):
+def create_app(cfg, meta, display, wifi):
     from flask import Flask, Response, jsonify, request, send_from_directory
 
     app = Flask(__name__, static_folder=None)
@@ -1107,6 +1808,10 @@ def create_app(cfg, meta, display):
     def index():
         return send_from_directory(WEB_DIR, "index.html", max_age=0)
 
+    @app.get("/wifi")
+    def wifi_page():
+        return send_from_directory(WEB_DIR, "wifi.html", max_age=0)
+
     @app.get("/media/<path:name>")
     def media(name):
         return send_from_directory(MEDIA_DIR, valid_media_name(name))
@@ -1122,8 +1827,9 @@ def create_app(cfg, meta, display):
         settings = {k: v for k, v in s["settings"].items() if k not in ("web_password", "extra_mpv_args")}
         settings["web_password_set"] = bool(s["settings"]["web_password"])
         plan = plan_resolution(s["settings"])
-        return jsonify(settings=settings, playlist=s["playlist"], triggers=s["triggers"], files=files,
-                       pins=ALLOWED_PINS, phys=PHYS, system=system_info(),
+        return jsonify(settings=settings, playlists=s["playlists"], active=s["active_playlist"],
+                       triggers=s["triggers"], files=files, pins=ALLOWED_PINS, phys=PHYS,
+                       system=system_info(), wifi=wifi.state(),
                        display={"label": plan["label"], "target": plan["target"],
                                 "connected": plan["detected"]["connected"],
                                 "detected": [plan["detected"]["width"], plan["detected"]["height"]]})
@@ -1133,9 +1839,10 @@ def create_app(cfg, meta, display):
         cfg.set_settings(request.get_json(force=True) or {})
         return jsonify(ok=True)
 
-    @app.post("/api/playlist")
-    def save_playlist():
-        cfg.set_playlist((request.get_json(force=True) or {}).get("items", []))
+    @app.post("/api/playlists")
+    def save_playlists():
+        body = request.get_json(force=True) or {}
+        cfg.set_playlists(body.get("playlists"), body.get("active"))
         return jsonify(ok=True)
 
     @app.post("/api/triggers")
@@ -1169,7 +1876,7 @@ def create_app(cfg, meta, display):
         finally:
             if tmp.exists():
                 tmp.unlink()
-        cfg.add_to_playlist(name)
+        cfg.add_to_playlist(name, request.form.get("playlist"))
         if kind == "video":
             meta.get(name)
         return jsonify(ok=True, name=name)
@@ -1187,7 +1894,13 @@ def create_app(cfg, meta, display):
     def preview():
         body = request.get_json(force=True) or {}
         try:
-            display.preview(valid_media_name(body.get("file")))
+            if body.get("slide") is not None:
+                item = clean_item({**body["slide"], "kind": "text"})
+                path = render_text_slide(item, display.mpv.plan["target"], cfg.setting("rotate"))
+                display.preview_path(path, "image")
+            else:
+                name = valid_media_name(body.get("file"))
+                display.preview_path(MEDIA_DIR / name, media_type(name))
         except RuntimeError as e:
             return jsonify(error=str(e)), 409
         return jsonify(ok=True)
@@ -1196,6 +1909,19 @@ def create_app(cfg, meta, display):
     def preview_stop():
         display.end_preview()
         return jsonify(ok=True)
+
+    @app.get("/api/wifi")
+    def wifi_info():
+        if request.args.get("scan"):
+            wifi.scan()
+        return jsonify(wifi.state())
+
+    @app.post("/api/wifi/connect")
+    def wifi_connect():
+        body = request.get_json(force=True) or {}
+        wifi.connect(body.get("ssid"), body.get("password"))
+        return jsonify(ok=True, message="Connecting... If it works, this Wi-Fi network disappears: "
+                       "reconnect your phone to your normal Wi-Fi and open the address shown on the Pi's screen.")
 
     @app.post("/api/detect_pin")
     def detect_pin():
@@ -1249,12 +1975,23 @@ def create_app(cfg, meta, display):
     return app
 
 
+def _heartbeat_loop(stop):
+    while not stop.is_set():
+        sd_notify("WATCHDOG=1")
+        stop.wait(5)
+
+
 def run_edit(cfg, stop):
     from werkzeug.serving import make_server
     cfg.sync_media()
-    display = EditDisplay(cfg)
+    wifi = WifiManager(cfg)
+    display = EditDisplay(cfg, wifi)
+    power = PowerButton(lambda: display.mpv)
+    power.start(cfg.snapshot()["settings"])
+    threading.Thread(target=_heartbeat_loop, args=(stop,), daemon=True).start()
     threading.Thread(target=display.loop, daemon=True).start()
-    app = create_app(cfg, MetaCache(), display)
+    threading.Thread(target=wifi.loop, daemon=True).start()
+    app = create_app(cfg, MetaCache(), display, wifi)
     port = cfg.setting("web_port")
     try:
         server = make_server("0.0.0.0", port, app, threaded=True)
@@ -1266,15 +2003,23 @@ def run_edit(cfg, stop):
     try:
         server.serve_forever()
     finally:
+        power.stop()
+        wifi.shutdown()
         display.stop_evt.set()
         time.sleep(0.5)
         display.mpv.stop()
 
 
 def run_play(cfg, stop):
+    delete_hotspot_profile()        # never leave the setup hotspot behind
     player = Player(cfg)
+    power = PowerButton(lambda: player.mpv)
+    power.start(cfg.snapshot()["settings"])
     threading.Thread(target=lambda: (stop.wait(), player.shutdown()), daemon=True).start()
-    player.run()
+    try:
+        player.run()
+    finally:
+        power.stop()
 
 
 def main():

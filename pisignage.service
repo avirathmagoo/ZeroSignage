@@ -12,6 +12,10 @@ RuntimeDirectory=pisignage
 Restart=always
 RestartSec=3
 TimeoutStopSec=10
+# Software watchdog: the program reports in every few seconds; if it ever hangs,
+# systemd restarts it. (The hardware watchdog is enabled by install.sh.)
+WatchdogSec=60
+NotifyAccess=main
 
 [Install]
 WantedBy=multi-user.target
