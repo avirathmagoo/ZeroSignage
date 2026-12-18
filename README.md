@@ -56,8 +56,10 @@ The hotspot only ever runs in edit mode; in play mode the Pi never opens a netwo
 ### Playlists tab
 - Create several playlists (**+ New**, Rename, Delete). The one marked *active* plays at boot.
 - **Upload** files by drag and drop; they join the playlist you are viewing. All files live in one shared **media library**
-  (bottom of the page), so one file can be in several playlists. ✕ removes an item from a playlist only; **Delete file** (library) removes it completely.
-- **Images**: per-item duration (blank = default). **Videos**: play them **N times** and/or **mute** them individually.
+  (bottom of the page), so one file can be in several playlists. ✕ removes an item from a playlist only; **Clear playlist** empties the
+  current playlist (files stay). In the **Media library** you can tick files and press **Delete selected**, or use **Delete ALL files**
+  (you must type DELETE to confirm). Deleting a file removes it from every playlist and trigger; text slides are not files and are kept.
+- **Images**: per-item duration (blank = default). **Videos**: play them **N times** and/or tick **Mute**. Each switch has its own text label; **Enabled** unticks an item to skip it without deleting it.
 - **Text slides**: *+ Text slide*, type an announcement and pick colours. The text is auto-sized to fill the screen.
 - ▲▼ reorder, the switch skips an item without deleting it, 👁 previews on the real monitor for 20 s.
 - Changes to playlists save automatically.

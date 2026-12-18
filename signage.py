@@ -417,13 +417,18 @@ class Config:
                 self.data["known_files"].append(name)
             self._save()
 
-    def remove_file(self, name):
+    def remove_files(self, names):
+        """Forget deleted media files everywhere (playlists, triggers, known list) in one write."""
+        names = set(names)
         with self.lock:
             for p in self.data["playlists"]:
-                p["items"] = [i for i in p["items"] if i.get("file") != name]
-            self.data["triggers"] = [t for t in self.data["triggers"] if t["file"] != name]
-            self.data["known_files"] = [n for n in self.data["known_files"] if n != name]
+                p["items"] = [i for i in p["items"] if i.get("file") not in names]
+            self.data["triggers"] = [t for t in self.data["triggers"] if t["file"] not in names]
+            self.data["known_files"] = [n for n in self.data["known_files"] if n not in names]
             self._save()
+
+    def remove_file(self, name):
+        self.remove_files([name])
 
     def sync_media(self):
         """Edit mode only: drop entries whose file vanished; add brand-new files to the active playlist."""
@@ -1890,6 +1895,26 @@ def create_app(cfg, meta, display, wifi):
         cfg.remove_file(name)
         return jsonify(ok=True)
 
+    @app.post("/api/media/delete")
+    def delete_many():
+        """Bulk delete: {"names": [...]} or {"all": true}. Text slides are not files and are left alone."""
+        body = request.get_json(force=True) or {}
+        if body.get("all"):
+            names = [m["name"] for m in list_media()]
+        else:
+            names = [valid_media_name(n) for n in (body.get("names") or [])]
+        deleted = 0
+        for n in names:
+            try:
+                p = MEDIA_DIR / n
+                if p.is_file():
+                    p.unlink()
+                    deleted += 1
+            except OSError as e:
+                log.warning("could not delete %s: %s", n, e)
+        cfg.remove_files(names)
+        return jsonify(ok=True, deleted=deleted)
+
     @app.post("/api/preview")
     def preview():
         body = request.get_json(force=True) or {}
@@ -1983,6 +2008,11 @@ def _heartbeat_loop(stop):
 
 def run_edit(cfg, stop):
     from werkzeug.serving import make_server
+    for junk in MEDIA_DIR.glob(".upload-*.part"):
+        try:
+            junk.unlink()
+        except OSError:
+            pass
     cfg.sync_media()
     wifi = WifiManager(cfg)
     display = EditDisplay(cfg, wifi)
